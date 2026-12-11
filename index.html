@@ -569,6 +569,7 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
   const selectedCurrency = venueCurrency(venues.find(v => v.id === form.venue_id)?.address);
   const currencyConflict = Boolean(form._sourceCurrency && selectedCurrency && form._sourceCurrency !== selectedCurrency);
   const duplicates = form._discoveryDraft ? duplicateCandidates(form) : [];
+  const showImageWarning = form._discoveryDraft && Boolean(form.imagem_url) && !canUseDiscoveryImage(form);
   const displayPrice = row => {
     const currency = venueCurrency(venues.find(v => v.id === row.venue_id)?.address);
     if (row.price == null || row.price === '') return '—';
@@ -699,6 +700,8 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
             <div className="form-group form-full">
               <label>Título</label>
               <input value={form.title||''} onChange={e=>setForm({...form,title:e.target.value})} placeholder="Nome da atividade" />
+              {duplicates.length > 0 && <ul aria-label="Possíveis duplicados no catálogo ou na fila">{duplicates.map(candidate =>
+                <li key={candidate.id}>{candidate.exact ? 'Duplicado — guardar bloqueado: ' : 'Possível duplicado: '}{candidate.title}</li>)}</ul>}
             </div>
             <div className="form-group form-full">
               <label>Descrição</label>
@@ -726,6 +729,7 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
             <div className="form-group">
               <label>{`Preço (${form._sourceCurrency || selectedCurrency || 'moeda por confirmar'})`}</label>
               <input type="number" value={form.price ?? ''} onChange={e=>setForm({...form,price:e.target.value === '' ? null : parseFloat(e.target.value)})} />
+              {currencyConflict && <p role="alert">A moeda da fonte não corresponde à morada do local selecionado.</p>}
             </div>
             <div className="form-group">
               <label>Data Início</label>
@@ -736,8 +740,10 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
               <input type="date" value={form.end_date?.slice(0,10)||''} onChange={e=>setForm({...form,end_date:e.target.value})} />
             </div>
             <div className="form-group">
-              <label>URL da Imagem</label>
-              <input value={form.imagem_url||''} onChange={e=>setForm({...form,imagem_url:e.target.value})} placeholder="https://..." />
+              <label htmlFor="activity-image-url">URL da Imagem</label>
+              <input id="activity-image-url" value={form.imagem_url||''} onChange={e=>setForm({...form,imagem_url:e.target.value})} placeholder="https://..."
+                aria-describedby={showImageWarning ? 'activity-image-warning' : undefined} />
+              {showImageWarning && <small id="activity-image-warning" role="status">Permissão por confirmar. A atividade será guardada sem imagem.</small>}
             </div>
             <div className="form-group">
               <label>Telefone (com código do país)</label>
@@ -793,33 +799,26 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
               </div>
             )}
             <div className="form-group" style={{justifyContent:'flex-end',flexDirection:'row',gap:16,alignItems:'center'}}>
-              <label className="form-check">
-                <input type="checkbox" checked={form.is_free||false} onChange={e=>setForm({...form,is_free:e.target.checked})} /> Gratuita
-              </label>
+              {form._discoveryDraft ? (
+                <label>
+                  Gratuidade
+                  <select value={form.is_free == null ? '' : String(form.is_free)}
+                    onChange={e=>setForm({...form,is_free:e.target.value === '' ? null : e.target.value === 'true'})}>
+                    <option value="">Por confirmar</option>
+                    <option value="true">Gratuita</option>
+                    <option value="false">Paga</option>
+                  </select>
+                </label>
+              ) : (
+                <label className="form-check">
+                  <input type="checkbox" checked={form.is_free||false} onChange={e=>setForm({...form,is_free:e.target.checked})} /> Gratuita
+                </label>
+              )}
               <label className="form-check">
                 <input type="checkbox" checked={form.is_sponsored||false} onChange={e=>setForm({...form,is_sponsored:e.target.checked})} /> Patrocinada
               </label>
             </div>
           </div>
-          {form._discoveryDraft && (
-            <div>
-              <p>Pré-visualização Discovery Hub. Guardar cria a atividade no catálogo.</p>
-              {typeof form._sourceAudience === 'string' && form._sourceAudience && <p>Público na fonte: {form._sourceAudience}</p>}
-              <p>Inscrição por confirmar.
-                {typeof form._sourceBooking === 'string' && form._sourceBooking && ' Informação da fonte: ' + form._sourceBooking}</p>
-              {!form.start_date && (!form.recurrence_type || ['none','biweekly'].includes(form.recurrence_type)) && <p>Data de início por confirmar.</p>}
-              {form._sourceVenue && <p>Local na fonte: {form._sourceVenue}</p>}
-              {currencyConflict && <p role="alert">A moeda da fonte não corresponde à morada do local selecionado.</p>}
-              {duplicates.length > 0 && <ul aria-label="Possíveis duplicados no catálogo ou na fila">{duplicates.map(candidate =>
-                <li key={candidate.id}>{candidate.exact ? 'Duplicado — guardar bloqueado: ' : 'Possível duplicado: '}{candidate.title}</li>)}</ul>}
-              {!venues.some(v => v.id === form.venue_id) && <p>Local por confirmar.</p>}
-              {!categories.some(c => c.key === form.category) && <p>Categoria por confirmar.</p>}
-              {form.is_free === null && <button type="button" onClick={()=>setForm({...form,is_free:false})}>Confirmar que a atividade não é gratuita</button>}
-              {form.imagem_url && <p>{canUseDiscoveryImage(form)
-                ? 'Uso da imagem autorizado pela organização.'
-                : 'Permissão da imagem por confirmar. A atividade será guardada sem imagem.'}</p>}
-            </div>
-          )}
           <div className="form-actions">
             <button className="btn btn-outline" onClick={closeActivity} disabled={saving}>Cancelar</button>
             <button className="btn btn-primary" onClick={save} disabled={saving}>{saving?'Salvando...':'Salvar'}</button>
