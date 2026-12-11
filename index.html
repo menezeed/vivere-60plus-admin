@@ -310,6 +310,74 @@ function ActivitiesTab({ showToast, categories = [] }) {
   const [form, setForm]       = useState({});
   const [saving, setSaving]   = useState(false);
 
+  function validateDiscoveryActivity(activity) {
+    if (!activity || typeof activity !== 'object' || Array.isArray(activity)) throw new Error('Atividade inválida.');
+    const textLimits = { title: 300, description: 20000, url: 2048, category: 120, venue_id: 36, start_date: 40,
+      end_date: 40, recurrence_type: 12, recurrence_time: 5, phone: 16, imagem_url: 2048 };
+    const clean = {};
+    for (const [key, limit] of Object.entries(textLimits)) {
+      const value = activity[key];
+      if (value == null) { clean[key] = null; continue; }
+      if (typeof value !== 'string' || value.length > limit) throw new Error(`Campo inválido: ${key}.`);
+      clean[key] = value.trim() || null;
+    }
+    for (const key of ['url', 'imagem_url']) {
+      if (!clean[key]) continue;
+      const url = new URL(clean[key]);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error(`Link inválido: ${key}.`);
+    }
+    for (const key of ['start_date', 'end_date']) {
+      const value = clean[key];
+      if (value && (!/^\d{4}-\d{2}-\d{2}(?:T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value)
+        || !Number.isFinite(Date.parse(value)) || new Date(value.slice(0, 10) + 'T00:00:00Z').toISOString().slice(0, 10) !== value.slice(0, 10))) {
+        throw new Error(`Data inválida: ${key}.`);
+      }
+    }
+    if (clean.start_date && clean.end_date && Date.parse(clean.end_date) < Date.parse(clean.start_date)) throw new Error('A data final antecede o início.');
+    if (clean.venue_id && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(clean.venue_id)) throw new Error('Identificador de local inválido.');
+    if (clean.phone && !/^\+[1-9]\d{7,14}$/.test(clean.phone)) throw new Error('Telefone inválido.');
+    if (clean.recurrence_time && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(clean.recurrence_time)) throw new Error('Hora inválida.');
+    if (clean.recurrence_type && !['none', 'daily', 'weekly', 'biweekly', 'monthly'].includes(clean.recurrence_type)) throw new Error('Recorrência inválida.');
+    const days = activity.recurrence_days ?? [];
+    const monthly = clean.recurrence_type === 'monthly';
+    if (!Array.isArray(days) || days.some(day => !Number.isInteger(day) || day < (monthly ? 1 : 0) || day > (monthly ? 31 : 6))) {
+      throw new Error('Dias da recorrência inválidos.');
+    }
+    const price = activity.price ?? null;
+    if (price !== null && (typeof price !== 'number' || !Number.isFinite(price) || price < 0)) throw new Error('Preço inválido.');
+    const free = activity.is_free ?? null;
+    if (free !== null && typeof free !== 'boolean') throw new Error('Indicação de gratuidade inválida.');
+    if (free === true && price !== null && price !== 0) throw new Error('Uma atividade gratuita não pode indicar um preço positivo.');
+    return { ...clean, recurrence_days: days, price, is_free: free };
+  }
+
+  async function loadDiscoveryDraft(event) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      if (file.size > 2 * 1024 * 1024) throw new Error('O ficheiro excede 2 MB.');
+      const draft = JSON.parse(await file.text());
+      if (draft?.format !== 'vivere-discovery-hub/export@1' || !Array.isArray(draft.records) || draft.records.length !== 1) {
+        throw new Error('Selecione um rascunho Discovery Hub com uma atividade.');
+      }
+      const record = draft.records[0];
+      const imported = validateDiscoveryActivity(record?.vivere);
+      const warnings = Array.isArray(record.metadata?.warnings) ? record.metadata.warnings : [];
+      const imagePermission = warnings.find(w => typeof w === 'string' && /^Reviewer-supplied image permission reference: \S/.test(w));
+      setForm({ ...imported, imagem_url: null, is_sponsored: false,
+        _discoveryDraft: true, _draftApproved: null, _sourceAudience: record.metadata?.age_eligibility || '',
+        _sourceBooking: record.metadata?.booking_information || '', _candidateImage: imagePermission ? imported.imagem_url : null,
+        _imageReference: imagePermission || '',
+        _sourceCurrency: ['GBP', 'EUR', 'BRL'].includes(record.metadata?.currency) ? record.metadata.currency : null });
+      setModal('new');
+    } catch (err) { showToast(err.message || 'Rascunho inválido.', 'error'); }
+  }
+
+  function reviewKey(activity) {
+    return JSON.stringify(Object.entries(activity).filter(([key]) => !key.startsWith('_')));
+  }
+
   useEffect(() => { load(); }, []);
 
   async function load() {
@@ -334,11 +402,23 @@ function ActivitiesTab({ showToast, categories = [] }) {
   }
 
   async function save() {
+    if (form._discoveryDraft) {
+      try { validateDiscoveryActivity(form); }
+      catch (err) { showToast(err.message, 'error'); return; }
+      if (form._draftApproved !== reviewKey(form) || !form.title?.trim() || !form.start_date || !form.recurrence_type || !form.recurrence_time
+        || (['weekly', 'biweekly', 'monthly'].includes(form.recurrence_type) && !form.recurrence_days.length)
+        || form.is_free === null || (form.price === 0 && !form.is_free)
+        || !categories.some(c => c.key === form.category) || !venues.some(v => v.id === form.venue_id)) {
+        showToast('Confirme a revisão, o local, a categoria, a data, a hora e o preço antes de guardar.', 'error');
+        return;
+      }
+    }
     setSaving(true);
     try {
       // Remove campos que existem só no estado do formulário (nunca no banco) —
       // evita erros de "coluna não existe" se algum dia surgir outro campo assim
       const cleanForm = Object.fromEntries(Object.entries(form).filter(([k]) => !k.startsWith('_')));
+      if (form._discoveryDraft && form.recurrence_type === 'none') cleanForm.schedule = form.schedule || form.recurrence_time;
       if (!cleanForm.venue_id) cleanForm.venue_id = null;
       if (!cleanForm.start_date) cleanForm.start_date = null;
       if (!cleanForm.end_date) cleanForm.end_date = null;
@@ -417,7 +497,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
       </div>
 
       <div style={{background:'var(--green-l)',border:'1px solid var(--green)',borderRadius:10,padding:'12px 16px',marginBottom:20,fontSize:13,color:'var(--green)'}}>
-        <strong>📋 Campos obrigatórios para a atividade aparecer no app:</strong> Título, Categoria, Local, e (Data de início OU Recorrência com dias+horário). Sem preço definido, marca "Gratuita". Passa o rato sobre o badge "⚠️ pendente" na tabela para ver exatamente o que falta em cada atividade.
+        <strong>📋 Campos obrigatórios para a atividade aparecer no app:</strong> Título, Categoria, Local, e (Data de início OU Recorrência com dias+horário). Marca “Gratuita” apenas quando a fonte confirma entrada gratuita. Passa o rato sobre o badge “pendente” para ver o que falta.
       </div>
 
       <div className="table-card">
@@ -443,6 +523,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
               <button onClick={()=>{setSearch('');setFilterCat('');setFilterVenue('');}} style={{padding:'8px 12px',borderRadius:8,border:'1px solid var(--border)',background:'var(--bg)',cursor:'pointer',fontSize:13,color:'var(--muted)'}}>✕ Limpar</button>
             )}
           </div>
+          <label>Carregar rascunho Discovery Hub <input type="file" accept=".json,application/json" onChange={loadDiscoveryDraft} disabled={loading || modal !== null} /></label>
           <button className="btn btn-primary" onClick={openNew}>+ Nova Atividade</button>
         </div>
         {loading ? <div className="loading"><div className="spinner"/><div>Carregando...</div></div> :
@@ -512,8 +593,8 @@ function ActivitiesTab({ showToast, categories = [] }) {
               <input value={form.schedule||''} onChange={e=>setForm({...form,schedule:e.target.value})} placeholder="Ex: Hoje · 19:00" disabled={!!(form.recurrence_type && form.recurrence_type!=='none')} />
             </div>
             <div className="form-group">
-              <label>Preço (R$)</label>
-              <input type="number" value={form.price||0} onChange={e=>setForm({...form,price:parseFloat(e.target.value)})} />
+              <label>{form._discoveryDraft ? `Preço${form._sourceCurrency ? ' (' + form._sourceCurrency + ')' : ''}` : 'Preço (R$)'}</label>
+              <input type="number" value={form.price ?? ''} onChange={e=>setForm({...form,price:e.target.value === '' ? null : parseFloat(e.target.value)})} />
             </div>
             <div className="form-group">
               <label>Data Início</label>
@@ -555,7 +636,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
                       const days = form.recurrence_days||[];
                       const sel  = days.includes(i);
                       return (
-                        <button key={i} type="button"
+                        <button key={i} type="button" aria-pressed={sel}
                           style={{padding:'6px 14px',borderRadius:20,border:'1px solid',fontSize:13,fontWeight:600,cursor:'pointer',
                             backgroundColor:sel?'#1B6B45':'transparent',
                             borderColor:sel?'#1B6B45':'#D3D1C7',
@@ -574,9 +655,9 @@ function ActivitiesTab({ showToast, categories = [] }) {
                 )}
               </div>
             )}
-            {form.recurrence_type && form.recurrence_type!=='none' && (
+            {(form._discoveryDraft || (form.recurrence_type && form.recurrence_type!=='none')) && (
               <div className="form-group">
-                <label>Horário da Recorrência (para eventos repetidos)</label>
+                <label>{form._discoveryDraft ? 'Hora local da atividade' : 'Horário da Recorrência (para eventos repetidos)'}</label>
                 <input type="time" value={form.recurrence_time||''} onChange={e=>setForm({...form,recurrence_time:e.target.value})} />
               </div>
             )}
@@ -589,6 +670,23 @@ function ActivitiesTab({ showToast, categories = [] }) {
               </label>
             </div>
           </div>
+          {form._discoveryDraft && (
+            <div>
+              <p>Pré-visualização Discovery Hub. Guardar cria a atividade no catálogo.</p>
+              {typeof form._sourceAudience === 'string' && form._sourceAudience && <p>Público na fonte: {form._sourceAudience}</p>}
+              <p>Inscrição por confirmar.
+                {typeof form._sourceBooking === 'string' && form._sourceBooking && ' Informação da fonte: ' + form._sourceBooking}</p>
+              {!form.start_date && <p>Data de início por confirmar.</p>}
+              {!venues.some(v => v.id === form.venue_id) && <p>Local por confirmar.</p>}
+              {!categories.some(c => c.key === form.category) && <p>Categoria por confirmar.</p>}
+              {form.is_free === null && <button type="button" onClick={()=>setForm({...form,is_free:false})}>Confirmar que a atividade não é gratuita</button>}
+              {form._candidateImage && <label><input type="checkbox" checked={form.imagem_url === form._candidateImage}
+                onChange={e=>setForm({...form,imagem_url:e.target.checked ? form._candidateImage : null})} /> Confirmar uso da imagem ({form._imageReference})</label>}
+              <label><input type="checkbox" checked={form._draftApproved === reviewKey(form)}
+                onChange={e=>setForm({...form,_draftApproved:e.target.checked ? reviewKey(form) : null})} />
+                Confirmei a aprovação, a categoria, o local, os duplicados, os dados e as permissões deste registo.</label>
+            </div>
+          )}
           <div className="form-actions">
             <button className="btn btn-outline" onClick={()=>setModal(null)}>Cancelar</button>
             <button className="btn btn-primary" onClick={save} disabled={saving}>{saving?'Salvando...':'Salvar'}</button>
