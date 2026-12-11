@@ -299,6 +299,27 @@ function Modal({ title, onClose, children, width }) {
 }
 
 // ─── Activities ──────────────────────────────────────────────
+// Register exact HTTPS source and image origins only with documented organisation-wide image permission.
+// Factual-content permission does not grant image rights.
+const discoveryImagePermissions = {
+};
+
+function httpsOrigin(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function canUseDiscoveryImage(activity) {
+  const source = activity._sourceOrigin;
+  const image = httpsOrigin(activity.imagem_url);
+  return Boolean(source && source === httpsOrigin(activity.url) && image &&
+    discoveryImagePermissions[source]?.includes(image));
+}
+
 function ActivitiesTab({ showToast, categories = [], loadingCategories = false }) {
   const [rows, setRows]       = useState([]);
   const [venues, setVenues]   = useState([]);
@@ -413,14 +434,14 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
   }
 
   function openImportDraft(draft) {
-    setForm({ ...draft, _draftApproved: null });
+    setForm({ ...draft });
     setModal('new');
   }
 
   function closeActivity() {
     if (saving) return;
     if (form._discoveryDraft) {
-      setImportQueue(queue => queue.map(draft => draft._queueId === form._queueId ? { ...form, _draftApproved: null } : draft));
+      setImportQueue(queue => queue.map(draft => draft._queueId === form._queueId ? { ...form } : draft));
     }
     setModal(null);
   }
@@ -442,17 +463,13 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
       const venue_id = venueFromCatalogue(imported.venue_id, venueHint);
       return { ...imported, category, venue_id, is_sponsored: false,
         _queueId: index, _sourceVenue: [venueHint?.name, venueHint?.address].filter(value => typeof value === 'string').join(' · '),
-        _discoveryDraft: true, _draftApproved: null, _sourceAudience: record.metadata?.age_eligibility || '',
-        _sourceBooking: record.metadata?.booking_information || '', _approvedImageUrl: null,
+        _discoveryDraft: true, _sourceOrigin: httpsOrigin(imported.url), _sourceAudience: record.metadata?.age_eligibility || '',
+        _sourceBooking: record.metadata?.booking_information || '',
         _sourceCurrency: ['GBP', 'EUR', 'BRL'].includes(record.metadata?.currency) ? record.metadata.currency : null };
       });
       setImportQueue(next);
       openImportDraft(next[0]);
     } catch (err) { showToast(err.message || 'Rascunho inválido.', 'error'); }
-  }
-
-  function reviewKey(activity) {
-    return JSON.stringify(Object.entries(activity).filter(([key]) => !key.startsWith('_') || key === '_approvedImageUrl'));
   }
 
   useEffect(() => { load(); }, []);
@@ -492,11 +509,11 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
       try { validateDiscoveryActivity(form); }
       catch (err) { showToast(err.message, 'error'); return; }
       const needsAnchor = ['none', 'biweekly'].includes(form.recurrence_type);
-      if (form._draftApproved !== reviewKey(form) || !form.title?.trim() || (needsAnchor && !form.start_date) || !form.recurrence_type || !form.recurrence_time
+      if (!form.title?.trim() || (needsAnchor && !form.start_date) || !form.recurrence_type || !form.recurrence_time
         || (['weekly', 'biweekly', 'monthly'].includes(form.recurrence_type) && !form.recurrence_days.length)
         || form.is_free === null || (form.price === 0 && !form.is_free)
         || !categories.some(c => c.key === form.category) || !venues.some(v => v.id === form.venue_id)) {
-        showToast('Confirme a revisão, o local, a categoria, a data, a hora e o preço antes de guardar.', 'error');
+        showToast('Preencha o título, o local, a categoria, o horário e os dados de preço obrigatórios.', 'error');
         return;
       }
     }
@@ -506,7 +523,7 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
       // evita erros de "coluna não existe" se algum dia surgir outro campo assim
       const cleanForm = Object.fromEntries(Object.entries(form).filter(([k]) => !k.startsWith('_')));
       if (form._discoveryDraft && form.recurrence_type === 'none') cleanForm.schedule = form.schedule || form.recurrence_time;
-      if (form._discoveryDraft && form._approvedImageUrl !== cleanForm.imagem_url) cleanForm.imagem_url = null;
+      if (form._discoveryDraft && !canUseDiscoveryImage(form)) cleanForm.imagem_url = null;
       if (!cleanForm.venue_id) cleanForm.venue_id = null;
       if (!cleanForm.start_date) cleanForm.start_date = null;
       if (!cleanForm.end_date) cleanForm.end_date = null;
@@ -720,7 +737,7 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
             </div>
             <div className="form-group">
               <label>URL da Imagem</label>
-              <input value={form.imagem_url||''} onChange={e=>setForm({...form,imagem_url:e.target.value,...(form._discoveryDraft ? {_approvedImageUrl:null} : {})})} placeholder="https://..." />
+              <input value={form.imagem_url||''} onChange={e=>setForm({...form,imagem_url:e.target.value})} placeholder="https://..." />
             </div>
             <div className="form-group">
               <label>Telefone (com código do país)</label>
@@ -794,18 +811,13 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
               {form._sourceVenue && <p>Local na fonte: {form._sourceVenue}</p>}
               {currencyConflict && <p role="alert">A moeda da fonte não corresponde à morada do local selecionado.</p>}
               {duplicates.length > 0 && <ul aria-label="Possíveis duplicados no catálogo ou na fila">{duplicates.map(candidate =>
-                <li key={candidate.id}>{candidate.exact ? 'Duplicado — guardar bloqueado: ' : 'Possível duplicado: '}{candidate.title} ({candidate.id})</li>)}</ul>}
+                <li key={candidate.id}>{candidate.exact ? 'Duplicado — guardar bloqueado: ' : 'Possível duplicado: '}{candidate.title}</li>)}</ul>}
               {!venues.some(v => v.id === form.venue_id) && <p>Local por confirmar.</p>}
               {!categories.some(c => c.key === form.category) && <p>Categoria por confirmar.</p>}
               {form.is_free === null && <button type="button" onClick={()=>setForm({...form,is_free:false})}>Confirmar que a atividade não é gratuita</button>}
-              {form.imagem_url && <div>
-                <p>{form._approvedImageUrl === form.imagem_url ? 'Permissão para esta imagem confirmada pelo administrador.' : 'Permissão da imagem por confirmar. Sem confirmação, a atividade será guardada sem imagem.'}</p>
-                <label><input type="checkbox" checked={form._approvedImageUrl === form.imagem_url}
-                  onChange={e=>setForm({...form,_approvedImageUrl:e.target.checked ? form.imagem_url : null})} /> Confirmo que tenho autorização para usar este URL de imagem.</label>
-              </div>}
-              <label><input type="checkbox" checked={form._draftApproved === reviewKey(form)}
-                onChange={e=>setForm({...form,_draftApproved:e.target.checked ? reviewKey(form) : null})} />
-                Confirmei a aprovação, a categoria, o local, os duplicados, os dados e as permissões deste registo.</label>
+              {form.imagem_url && <p>{canUseDiscoveryImage(form)
+                ? 'Uso da imagem autorizado pela organização.'
+                : 'Permissão da imagem por confirmar. A atividade será guardada sem imagem.'}</p>}
             </div>
           )}
           <div className="form-actions">
