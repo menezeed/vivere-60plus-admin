@@ -440,13 +440,10 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
       const venueHint = record.metadata?.venue_match;
       const category = categoryFromCatalogue(imported.category, record.metadata?.source_categories);
       const venue_id = venueFromCatalogue(imported.venue_id, venueHint);
-      const warnings = Array.isArray(record.metadata?.warnings) ? record.metadata.warnings : [];
-      const imagePermission = warnings.find(w => typeof w === 'string' && /^Reviewer-supplied image permission reference: \S/.test(w));
-      return { ...imported, category, venue_id, imagem_url: null, is_sponsored: false,
+      return { ...imported, category, venue_id, is_sponsored: false,
         _queueId: index, _sourceVenue: [venueHint?.name, venueHint?.address].filter(value => typeof value === 'string').join(' · '),
         _discoveryDraft: true, _draftApproved: null, _sourceAudience: record.metadata?.age_eligibility || '',
-        _sourceBooking: record.metadata?.booking_information || '', _candidateImage: imagePermission ? imported.imagem_url : null,
-        _imageReference: imagePermission || '',
+        _sourceBooking: record.metadata?.booking_information || '', _approvedImageUrl: null,
         _sourceCurrency: ['GBP', 'EUR', 'BRL'].includes(record.metadata?.currency) ? record.metadata.currency : null };
       });
       setImportQueue(next);
@@ -455,7 +452,7 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
   }
 
   function reviewKey(activity) {
-    return JSON.stringify(Object.entries(activity).filter(([key]) => !key.startsWith('_')));
+    return JSON.stringify(Object.entries(activity).filter(([key]) => !key.startsWith('_') || key === '_approvedImageUrl'));
   }
 
   useEffect(() => { load(); }, []);
@@ -509,6 +506,7 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
       // evita erros de "coluna não existe" se algum dia surgir outro campo assim
       const cleanForm = Object.fromEntries(Object.entries(form).filter(([k]) => !k.startsWith('_')));
       if (form._discoveryDraft && form.recurrence_type === 'none') cleanForm.schedule = form.schedule || form.recurrence_time;
+      if (form._discoveryDraft && form._approvedImageUrl !== cleanForm.imagem_url) cleanForm.imagem_url = null;
       if (!cleanForm.venue_id) cleanForm.venue_id = null;
       if (!cleanForm.start_date) cleanForm.start_date = null;
       if (!cleanForm.end_date) cleanForm.end_date = null;
@@ -722,7 +720,7 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
             </div>
             <div className="form-group">
               <label>URL da Imagem</label>
-              <input value={form.imagem_url||''} onChange={e=>setForm({...form,imagem_url:e.target.value})} placeholder="https://..." />
+              <input value={form.imagem_url||''} onChange={e=>setForm({...form,imagem_url:e.target.value,...(form._discoveryDraft ? {_approvedImageUrl:null} : {})})} placeholder="https://..." />
             </div>
             <div className="form-group">
               <label>Telefone (com código do país)</label>
@@ -800,8 +798,11 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
               {!venues.some(v => v.id === form.venue_id) && <p>Local por confirmar.</p>}
               {!categories.some(c => c.key === form.category) && <p>Categoria por confirmar.</p>}
               {form.is_free === null && <button type="button" onClick={()=>setForm({...form,is_free:false})}>Confirmar que a atividade não é gratuita</button>}
-              {form._candidateImage && <label><input type="checkbox" checked={form.imagem_url === form._candidateImage}
-                onChange={e=>setForm({...form,imagem_url:e.target.checked ? form._candidateImage : null})} /> Confirmar uso da imagem ({form._imageReference})</label>}
+              {form.imagem_url && <div>
+                <p>{form._approvedImageUrl === form.imagem_url ? 'Permissão para esta imagem confirmada pelo administrador.' : 'Permissão da imagem por confirmar. Sem confirmação, a atividade será guardada sem imagem.'}</p>
+                <label><input type="checkbox" checked={form._approvedImageUrl === form.imagem_url}
+                  onChange={e=>setForm({...form,_approvedImageUrl:e.target.checked ? form.imagem_url : null})} /> Confirmo que tenho autorização para usar este URL de imagem.</label>
+              </div>}
               <label><input type="checkbox" checked={form._draftApproved === reviewKey(form)}
                 onChange={e=>setForm({...form,_draftApproved:e.target.checked ? reviewKey(form) : null})} />
                 Confirmei a aprovação, a categoria, o local, os duplicados, os dados e as permissões deste registo.</label>
