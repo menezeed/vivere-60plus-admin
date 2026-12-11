@@ -309,6 +309,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
   const [modal, setModal]     = useState(null); // null | 'new' | row
   const [form, setForm]       = useState({});
   const [saving, setSaving]   = useState(false);
+  const [importQueue, setImportQueue] = useState([]);
 
   function validateDiscoveryActivity(activity) {
     if (!activity || typeof activity !== 'object' || Array.isArray(activity)) throw new Error('Atividade inválida.');
@@ -351,6 +352,65 @@ function ActivitiesTab({ showToast, categories = [] }) {
     return { ...clean, recurrence_days: days, price, is_free: free };
   }
 
+  const exactText = value => typeof value === 'string' ? value.normalize('NFC').trim().toLowerCase().replace(/\s+/g, ' ') : '';
+
+  function venueCurrency(address) {
+    const text = exactText(address);
+    const uk = /\b(?:uk|united kingdom|england|london|scotland|wales|northern ireland)\b|\b[a-z]{1,2}\d[a-z\d]?\s*\d[a-z]{2}\b/.test(text);
+    const br = /\b(?:brazil|brasil)\b|\b\d{5}-\d{3}\b/.test(text);
+    if (uk === br) return null;
+    return uk ? 'GBP' : 'BRL';
+  }
+
+  function categoryFromCatalogue(importedKey, sourceCategories) {
+    const matches = categories.filter(c => c.key === importedKey);
+    if (matches.length === 1) return matches[0].key;
+    if (importedKey || !Array.isArray(sourceCategories)) return null;
+    const source = new Set(sourceCategories.map(exactText).filter(Boolean));
+    const candidates = categories.filter(c => [c.key, c.label_pt, c.label_en].some(name => source.has(exactText(name))));
+    return candidates.length === 1 ? candidates[0].key : null;
+  }
+
+  function venueFromCatalogue(importedId, hint) {
+    if (importedId) return venues.filter(v => v.id === importedId).length === 1 ? importedId : null;
+    const name = exactText(hint?.name), address = exactText(hint?.address);
+    if (!name || !address) return null;
+    const matches = venues.filter(v => exactText(v.name) === name && exactText(v.address) === address);
+    return matches.length === 1 ? matches[0].id : null;
+  }
+
+  function duplicateCandidates(activity) {
+    const occurrence = item => JSON.stringify([
+      item.recurrence_type || 'none',
+      [...(Array.isArray(item.recurrence_days) ? item.recurrence_days : [])].map(String).sort(),
+      item.recurrence_time?.slice(0, 5) || null,
+      !item.recurrence_type || ['none', 'biweekly'].includes(item.recurrence_type) ? item.start_date?.slice(0, 10) : null,
+    ]);
+    const title = exactText(activity.title);
+    const earlierDrafts = importQueue.filter(draft => draft._queueId < activity._queueId);
+    return [...rows, ...earlierDrafts].flatMap(row => {
+      const sameTitle = title && title === exactText(row.title);
+      const sameVenue = activity.venue_id && activity.venue_id === row.venue_id;
+      const sameUrl = activity.url && activity.url === row.url;
+      if (!sameUrl && !(sameTitle && sameVenue)) return [];
+      return [{ id: row.id ?? `fila-${row._queueId + 1}`, title: row.title,
+        exact: Boolean(sameTitle && sameVenue && occurrence(activity) === occurrence(row)) }];
+    });
+  }
+
+  function openImportDraft(draft) {
+    setForm({ ...draft, _draftApproved: null });
+    setModal('new');
+  }
+
+  function closeActivity() {
+    if (saving) return;
+    if (form._discoveryDraft) {
+      setImportQueue(queue => queue.map(draft => draft._queueId === form._queueId ? { ...form, _draftApproved: null } : draft));
+    }
+    setModal(null);
+  }
+
   async function loadDiscoveryDraft(event) {
     const file = event.target.files?.[0];
     event.target.value = '';
@@ -358,19 +418,25 @@ function ActivitiesTab({ showToast, categories = [] }) {
     try {
       if (file.size > 2 * 1024 * 1024) throw new Error('O ficheiro excede 2 MB.');
       const draft = JSON.parse(await file.text());
-      if (draft?.format !== 'vivere-discovery-hub/export@1' || !Array.isArray(draft.records) || draft.records.length !== 1) {
-        throw new Error('Selecione um rascunho Discovery Hub com uma atividade.');
+      if (draft?.format !== 'vivere-discovery-hub/export@1' || !Array.isArray(draft.records) || !draft.records.length) {
+        throw new Error('Selecione um ficheiro Discovery Hub com atividades.');
       }
-      const record = draft.records[0];
+      const next = draft.records.map((record, index) => {
       const imported = validateDiscoveryActivity(record?.vivere);
+      const venueHint = record.metadata?.venue_match;
+      const category = categoryFromCatalogue(imported.category, record.metadata?.source_categories);
+      const venue_id = venueFromCatalogue(imported.venue_id, venueHint);
       const warnings = Array.isArray(record.metadata?.warnings) ? record.metadata.warnings : [];
       const imagePermission = warnings.find(w => typeof w === 'string' && /^Reviewer-supplied image permission reference: \S/.test(w));
-      setForm({ ...imported, imagem_url: null, is_sponsored: false,
+      return { ...imported, category, venue_id, imagem_url: null, is_sponsored: false,
+        _queueId: index, _sourceVenue: [venueHint?.name, venueHint?.address].filter(value => typeof value === 'string').join(' · '),
         _discoveryDraft: true, _draftApproved: null, _sourceAudience: record.metadata?.age_eligibility || '',
         _sourceBooking: record.metadata?.booking_information || '', _candidateImage: imagePermission ? imported.imagem_url : null,
         _imageReference: imagePermission || '',
-        _sourceCurrency: ['GBP', 'EUR', 'BRL'].includes(record.metadata?.currency) ? record.metadata.currency : null });
-      setModal('new');
+        _sourceCurrency: ['GBP', 'EUR', 'BRL'].includes(record.metadata?.currency) ? record.metadata.currency : null };
+      });
+      setImportQueue(next);
+      openImportDraft(next[0]);
     } catch (err) { showToast(err.message || 'Rascunho inválido.', 'error'); }
   }
 
@@ -384,7 +450,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
     setLoading(true);
     const [acts, vens] = await Promise.all([
       db.get('activities', 'order=created_at.desc'),
-      db.get('venues', 'order=name.asc&select=id,name'),
+      db.get('venues', 'order=name.asc&select=id,name,address'),
     ]);
     setRows(Array.isArray(acts) ? acts : []);
     setVenues(Array.isArray(vens) ? vens : []);
@@ -403,6 +469,15 @@ function ActivitiesTab({ showToast, categories = [] }) {
 
   async function save() {
     if (form._discoveryDraft) {
+      if (loading || saving) return;
+      if (duplicateCandidates(form).some(candidate => candidate.exact)) {
+        showToast('Atividade duplicada no catálogo. Consulte o registo existente.', 'error');
+        return;
+      }
+      if (currencyConflict) {
+        showToast('A moeda da fonte não corresponde à morada do local selecionado.', 'error');
+        return;
+      }
       try { validateDiscoveryActivity(form); }
       catch (err) { showToast(err.message, 'error'); return; }
       if (form._draftApproved !== reviewKey(form) || !form.title?.trim() || !form.start_date || !form.recurrence_type || !form.recurrence_time
@@ -427,6 +502,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
         const today = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
         const body = { ...cleanForm, start_date: cleanForm.start_date || today };
         await db.post('activities', body);
+        if (form._discoveryDraft) setImportQueue(queue => queue.filter(draft => draft._queueId !== form._queueId));
         showToast('Atividade criada!', 'success');
       } else {
         await db.patch('activities', form.id, cleanForm);
@@ -459,6 +535,16 @@ function ActivitiesTab({ showToast, categories = [] }) {
     });
     setModal('new');
   }
+
+  const selectedCurrency = venueCurrency(venues.find(v => v.id === form.venue_id)?.address);
+  const currencyConflict = Boolean(form._sourceCurrency && selectedCurrency && form._sourceCurrency !== selectedCurrency);
+  const duplicates = form._discoveryDraft ? duplicateCandidates(form) : [];
+  const displayPrice = row => {
+    const currency = venueCurrency(venues.find(v => v.id === row.venue_id)?.address);
+    if (row.price == null || row.price === '') return '—';
+    if (!currency) return `${row.price} · moeda por confirmar`;
+    return new Intl.NumberFormat(currency === 'GBP' ? 'en-GB' : 'pt-BR', { style: 'currency', currency }).format(row.price);
+  };
 
   const filtered = rows.filter(r => {
             const matchText = !search || r.title?.toLowerCase().includes(search.toLowerCase());
@@ -503,7 +589,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
       <div className="table-card">
         <div className="table-header">
           <div style={{display:'flex',gap:8,flex:1,flexWrap:'wrap',alignItems:'center'}}>
-            <div className="search-box">
+            <div className="search-box" style={{flex:'1 1 220px',minWidth:0}}>
               <span>🔍</span>
               <input placeholder="Pesquisar atividade..." value={search} onChange={e=>setSearch(e.target.value)} />
             </div>
@@ -523,9 +609,24 @@ function ActivitiesTab({ showToast, categories = [] }) {
               <button onClick={()=>{setSearch('');setFilterCat('');setFilterVenue('');}} style={{padding:'8px 12px',borderRadius:8,border:'1px solid var(--border)',background:'var(--bg)',cursor:'pointer',fontSize:13,color:'var(--muted)'}}>✕ Limpar</button>
             )}
           </div>
-          <label>Carregar rascunho Discovery Hub <input type="file" accept=".json,application/json" onChange={loadDiscoveryDraft} disabled={loading || modal !== null} /></label>
+          <label className="btn btn-outline" style={{display:'flex',alignItems:'center',gap:6}}>
+            Importar Discovery Hub
+            <input aria-label="Carregar rascunho Discovery Hub" type="file" accept=".json,application/json" onChange={loadDiscoveryDraft}
+              disabled={loading || modal !== null || importQueue.length > 0} style={{width:155}} />
+          </label>
           <button className="btn btn-primary" onClick={openNew}>+ Nova Atividade</button>
         </div>
+        {importQueue.length > 0 && (
+          <section aria-label="Fila Discovery Hub" style={{padding:12}}>
+            <strong>Fila Discovery Hub ({importQueue.length})</strong>
+            <ul>{importQueue.map(draft => <li key={draft._queueId}>
+              <button type="button" className="btn btn-outline btn-sm" disabled={loading || modal !== null}
+                onClick={()=>openImportDraft(draft)}>{draft.title || 'Atividade sem título'}</button>
+              <button type="button" className="btn btn-outline btn-sm" disabled={modal !== null}
+                onClick={()=>setImportQueue(queue=>queue.filter(item=>item._queueId !== draft._queueId))}>Remover da fila</button>
+            </li>)}</ul>
+          </section>
+        )}
         {loading ? <div className="loading"><div className="spinner"/><div>Carregando...</div></div> :
         filtered.length === 0 ? <div className="empty"><div className="icon">📅</div><div>Nenhuma atividade encontrada.</div></div> :
         <table>
@@ -541,7 +642,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
                 <td><span className="badge badge-gray">{r.category}</span></td>
                 <td>{r.recurrence_type && r.recurrence_type!=='none' ? <span className="badge badge-green">{r.recurrence_type==='daily'?'Diário':r.recurrence_type==='weekly'?'Semanal':r.recurrence_type==='biweekly'?'Quinzenal':'Mensal'}</span> : <span className="badge badge-gray">Único</span>}</td>
                 <td style={{color:'var(--muted)',fontSize:13}}>{r.schedule}</td>
-                <td>{r.is_free ? <span className="badge badge-green">Grátis</span> : `R$ ${r.price}`}</td>
+                <td>{r.is_free ? <span className="badge badge-green">Grátis</span> : displayPrice(r)}</td>
                 <td>
                   {isComplete
                     ? <span className="badge badge-green" title="Todos os campos obrigatórios preenchidos">✅ Completa</span>
@@ -563,7 +664,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
       </div>
 
       {modal !== null && (
-        <Modal title={modal==='new'?'Nova Atividade':'Editar Atividade'} onClose={()=>setModal(null)} width={1320}>
+        <Modal title={modal==='new'?'Nova Atividade':'Editar Atividade'} onClose={closeActivity} width={1320}>
           <div className="form-grid form-grid-3">
             <div className="form-group form-full">
               <label>Título</label>
@@ -593,7 +694,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
               <input value={form.schedule||''} onChange={e=>setForm({...form,schedule:e.target.value})} placeholder="Ex: Hoje · 19:00" disabled={!!(form.recurrence_type && form.recurrence_type!=='none')} />
             </div>
             <div className="form-group">
-              <label>{form._discoveryDraft ? `Preço${form._sourceCurrency ? ' (' + form._sourceCurrency + ')' : ''}` : 'Preço (R$)'}</label>
+              <label>{`Preço (${form._sourceCurrency || selectedCurrency || 'moeda por confirmar'})`}</label>
               <input type="number" value={form.price ?? ''} onChange={e=>setForm({...form,price:e.target.value === '' ? null : parseFloat(e.target.value)})} />
             </div>
             <div className="form-group">
@@ -677,6 +778,10 @@ function ActivitiesTab({ showToast, categories = [] }) {
               <p>Inscrição por confirmar.
                 {typeof form._sourceBooking === 'string' && form._sourceBooking && ' Informação da fonte: ' + form._sourceBooking}</p>
               {!form.start_date && <p>Data de início por confirmar.</p>}
+              {form._sourceVenue && <p>Local na fonte: {form._sourceVenue}</p>}
+              {currencyConflict && <p role="alert">A moeda da fonte não corresponde à morada do local selecionado.</p>}
+              {duplicates.length > 0 && <ul aria-label="Possíveis duplicados no catálogo ou na fila">{duplicates.map(candidate =>
+                <li key={candidate.id}>{candidate.exact ? 'Duplicado — guardar bloqueado: ' : 'Possível duplicado: '}{candidate.title} ({candidate.id})</li>)}</ul>}
               {!venues.some(v => v.id === form.venue_id) && <p>Local por confirmar.</p>}
               {!categories.some(c => c.key === form.category) && <p>Categoria por confirmar.</p>}
               {form.is_free === null && <button type="button" onClick={()=>setForm({...form,is_free:false})}>Confirmar que a atividade não é gratuita</button>}
@@ -688,7 +793,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
             </div>
           )}
           <div className="form-actions">
-            <button className="btn btn-outline" onClick={()=>setModal(null)}>Cancelar</button>
+            <button className="btn btn-outline" onClick={closeActivity} disabled={saving}>Cancelar</button>
             <button className="btn btn-primary" onClick={save} disabled={saving}>{saving?'Salvando...':'Salvar'}</button>
           </div>
         </Modal>
