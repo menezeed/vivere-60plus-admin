@@ -299,7 +299,7 @@ function Modal({ title, onClose, children, width }) {
 }
 
 // ─── Activities ──────────────────────────────────────────────
-function ActivitiesTab({ showToast, categories = [] }) {
+function ActivitiesTab({ showToast, categories = [], loadingCategories = false }) {
   const [rows, setRows]       = useState([]);
   const [venues, setVenues]   = useState([]);
   const [loading, setLoading] = useState(true);
@@ -363,7 +363,8 @@ function ActivitiesTab({ showToast, categories = [] }) {
   }
 
   function categoryFromCatalogue(importedKey, sourceCategories) {
-    const matches = categories.filter(c => c.key === importedKey);
+    const key = exactText(importedKey);
+    const matches = key ? categories.filter(c => exactText(c.key) === key) : [];
     if (matches.length === 1) return matches[0].key;
     if (importedKey || !Array.isArray(sourceCategories)) return null;
     const source = new Set(sourceCategories.map(exactText).filter(Boolean));
@@ -371,11 +372,24 @@ function ActivitiesTab({ showToast, categories = [] }) {
     return candidates.length === 1 ? candidates[0].key : null;
   }
 
+  function britishAddress(value) {
+    const text = exactText(value);
+    const postcode = /\b([a-z]{1,2}\d[a-z\d]?)\s*(\d[a-z]{2})\b/.exec(text);
+    // Match a numbered street and full postcode; locality and country formatting may vary.
+    const street = /^\s*(\d+[a-z]?\s+[^,]+?\b(?:road|rd\.?|street|st\.?|lane|ln\.?|avenue|ave\.?|way|place|drive|close))(?=\s|,|$)/.exec(text)?.[1];
+    if (!postcode || !street) return null;
+    const suffix = { rd: 'road', st: 'street', ln: 'lane', ave: 'avenue' };
+    const normalized = street.replace(/\.$/, '').replace(/\b(rd|st|ln|ave)$/, part => suffix[part]);
+    return normalized + '|' + postcode[1] + postcode[2];
+  }
+
   function venueFromCatalogue(importedId, hint) {
     if (importedId) return venues.filter(v => v.id === importedId).length === 1 ? importedId : null;
     const name = exactText(hint?.name), address = exactText(hint?.address);
+    const ukAddress = britishAddress(address);
     if (!name || !address) return null;
-    const matches = venues.filter(v => exactText(v.name) === name && exactText(v.address) === address);
+    const matches = venues.filter(v => exactText(v.name) === name &&
+      (exactText(v.address) === address || (ukAddress !== null && britishAddress(v.address) === ukAddress)));
     return matches.length === 1 ? matches[0].id : null;
   }
 
@@ -414,7 +428,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
   async function loadDiscoveryDraft(event) {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file) return;
+    if (!file || loading || loadingCategories || !categories.length) return;
     try {
       if (file.size > 2 * 1024 * 1024) throw new Error('O ficheiro excede 2 MB.');
       const draft = JSON.parse(await file.text());
@@ -480,7 +494,8 @@ function ActivitiesTab({ showToast, categories = [] }) {
       }
       try { validateDiscoveryActivity(form); }
       catch (err) { showToast(err.message, 'error'); return; }
-      if (form._draftApproved !== reviewKey(form) || !form.title?.trim() || !form.start_date || !form.recurrence_type || !form.recurrence_time
+      const needsAnchor = ['none', 'biweekly'].includes(form.recurrence_type);
+      if (form._draftApproved !== reviewKey(form) || !form.title?.trim() || (needsAnchor && !form.start_date) || !form.recurrence_type || !form.recurrence_time
         || (['weekly', 'biweekly', 'monthly'].includes(form.recurrence_type) && !form.recurrence_days.length)
         || form.is_free === null || (form.price === 0 && !form.is_free)
         || !categories.some(c => c.key === form.category) || !venues.some(v => v.id === form.venue_id)) {
@@ -500,7 +515,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
       if (modal === 'new') {
         const now = new Date();
         const today = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
-        const body = { ...cleanForm, start_date: cleanForm.start_date || today };
+        const body = form._discoveryDraft ? cleanForm : { ...cleanForm, start_date: cleanForm.start_date || today };
         await db.post('activities', body);
         if (form._discoveryDraft) setImportQueue(queue => queue.filter(draft => draft._queueId !== form._queueId));
         showToast('Atividade criada!', 'success');
@@ -612,7 +627,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
           <label className="btn btn-outline" style={{display:'flex',alignItems:'center',gap:6}}>
             Importar Discovery Hub
             <input aria-label="Carregar rascunho Discovery Hub" type="file" accept=".json,application/json" onChange={loadDiscoveryDraft}
-              disabled={loading || modal !== null || importQueue.length > 0} style={{width:155}} />
+              disabled={loading || loadingCategories || !categories.length || modal !== null || importQueue.length > 0} style={{width:155}} />
           </label>
           <button className="btn btn-primary" onClick={openNew}>+ Nova Atividade</button>
         </div>
@@ -777,7 +792,7 @@ function ActivitiesTab({ showToast, categories = [] }) {
               {typeof form._sourceAudience === 'string' && form._sourceAudience && <p>Público na fonte: {form._sourceAudience}</p>}
               <p>Inscrição por confirmar.
                 {typeof form._sourceBooking === 'string' && form._sourceBooking && ' Informação da fonte: ' + form._sourceBooking}</p>
-              {!form.start_date && <p>Data de início por confirmar.</p>}
+              {!form.start_date && (!form.recurrence_type || ['none','biweekly'].includes(form.recurrence_type)) && <p>Data de início por confirmar.</p>}
               {form._sourceVenue && <p>Local na fonte: {form._sourceVenue}</p>}
               {currencyConflict && <p role="alert">A moeda da fonte não corresponde à morada do local selecionado.</p>}
               {duplicates.length > 0 && <ul aria-label="Possíveis duplicados no catálogo ou na fila">{duplicates.map(candidate =>
@@ -1359,12 +1374,26 @@ function App() {
 
   const [categories, setCategories] = useState([]);
 
+  const [loadingCategories, setLoadingCategories] = useState(true);
+  const categoryRequest = React.useRef(0);
+
   async function loadCategories() {
-    const data = await db.get('categories', 'order=label_pt.asc');
-    setCategories(Array.isArray(data) ? data : []);
+    const request = ++categoryRequest.current;
+    setLoadingCategories(true);
+    try {
+      const data = await db.get('categories', 'order=label_pt.asc');
+      if (request === categoryRequest.current) setCategories(Array.isArray(data) ? data : []);
+    } catch {
+      if (request === categoryRequest.current) setCategories([]);
+    } finally {
+      if (request === categoryRequest.current) setLoadingCategories(false);
+    }
   }
 
-  React.useEffect(() => { loadCategories(); }, [session]);
+  React.useEffect(() => {
+    if (session) loadCategories();
+    return () => { categoryRequest.current++; };
+  }, [session]);
 
   async function searchLocation(text) {
     if (text.length < 3) { setLocResults([]); return; }
@@ -1495,7 +1524,7 @@ function App() {
           )}
         </div>
         <div className="content">
-          {tab==='activities' && <ActivitiesTab showToast={showToast} categories={categories} />}
+          {tab==='activities' && <ActivitiesTab showToast={showToast} categories={categories} loadingCategories={loadingCategories} />}
           {tab==='venues'     && <VenuesTab     showToast={showToast} />}
           {tab==='partners'   && <PartnersTab   showToast={showToast} />}
           {tab==='categories'  && <CategoriesTab  showToast={showToast} categories={categories} setCategories={setCategories} reloadCategories={loadCategories} />}
