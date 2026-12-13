@@ -159,6 +159,20 @@ const decodeNth = code => !Number.isInteger(code) ? null
   : code <= -10 && code >= -16 ? { ordinal: -1, weekday: -code - 10 }
   : code >= 10 && code <= 56 && code % 10 <= 6 ? { ordinal: Math.floor(code / 10), weekday: code % 10 } : null;
 const encodeNth = (ordinal, weekday) => ordinal === -1 ? -(10 + weekday) : ordinal * 10 + weekday;
+// Texto para a coluna schedule (igual ao do Discovery Hub): versões antigas da app mostram schedule quando não
+// sabem formatar monthly_nth.
+const NTH_EN = { 1: '1st', 2: '2nd', 3: '3rd', 4: '4th', 5: '5th', '-1': 'last' };
+const NTH_PT = { 1: '1ª', 2: '2ª', 3: '3ª', 4: '4ª', 5: '5ª', '-1': 'última' };
+const DAYS_EN = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const NTH_LABEL = /(?: of the month| do mês)(?: · \d{2}:\d{2})?$/;
+const nthSchedule = (days, time, lang) => {
+  const rules = (days || []).map(decodeNth).filter(Boolean);
+  const weekday = rules[0]?.weekday ?? 0;
+  const text = lang === 'pt'
+    ? `${rules.map(r => weekday === 0 || weekday === 6 ? (r.ordinal === -1 ? 'último' : NTH_PT[r.ordinal].replace('ª', 'º')) : NTH_PT[r.ordinal]).join(' e ')} ${NTH_WEEKDAYS[weekday].toLowerCase()} do mês`
+    : `${rules.map(r => NTH_EN[r.ordinal]).join(' & ')} ${DAYS_EN[weekday]} of the month`;
+  return (text.charAt(0).toUpperCase() + text.slice(1) + (time ? ` · ${time.slice(0, 5)}` : '')).slice(0, 120);
+};
 const formatNth = days => {
   const rules = (days || []).map(decodeNth).filter(Boolean);
   if (!rules.length) return 'Mensal';
@@ -539,6 +553,10 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
       const cleanForm = Object.fromEntries(Object.entries(form).filter(([k]) => !k.startsWith('_')));
       if (form._discoveryDraft && form.recurrence_type === 'none') cleanForm.schedule = form.schedule || form.recurrence_time;
       if (form._discoveryDraft && !canUseDiscoveryImage(form)) cleanForm.imagem_url = null;
+      if (cleanForm.recurrence_type === 'monthly_nth') {
+        const lang = venueCurrency(venues.find(v => v.id === cleanForm.venue_id)?.address) === 'BRL' ? 'pt' : 'en';
+        cleanForm.schedule = nthSchedule(cleanForm.recurrence_days, cleanForm.recurrence_time, lang);
+      } else if (NTH_LABEL.test(cleanForm.schedule || '')) cleanForm.schedule = null; // rótulo de um monthly_nth anterior
       if (!cleanForm.venue_id) cleanForm.venue_id = null;
       if (!cleanForm.start_date) cleanForm.start_date = null;
       if (!cleanForm.end_date) cleanForm.end_date = null;
