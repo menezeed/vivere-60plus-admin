@@ -151,6 +151,33 @@
 <body>
 <div id="root"></div>
 <script type="text/babel">
+// Recorrência mensal por dia da semana ordinal ('monthly_nth', mesmo formato do Discovery Hub e da app):
+// recurrence_days = ordinal * 10 + dia da semana (44 = 4ª quinta-feira); último = -(10 + dia da semana).
+const NTH_ORDINALS = [[1, '1ª'], [2, '2ª'], [3, '3ª'], [4, '4ª'], [5, '5ª'], [-1, 'Última']];
+const NTH_WEEKDAYS = ['Domingo', 'Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado'];
+const decodeNth = code => !Number.isInteger(code) ? null
+  : code <= -10 && code >= -16 ? { ordinal: -1, weekday: -code - 10 }
+  : code >= 10 && code <= 56 && code % 10 <= 6 ? { ordinal: Math.floor(code / 10), weekday: code % 10 } : null;
+const encodeNth = (ordinal, weekday) => ordinal === -1 ? -(10 + weekday) : ordinal * 10 + weekday;
+// Texto para a coluna schedule (igual ao do Discovery Hub): versões antigas da app mostram schedule quando não
+// sabem formatar monthly_nth.
+const NTH_EN = { 1: '1st', 2: '2nd', 3: '3rd', 4: '4th', 5: '5th', '-1': 'last' };
+const NTH_PT = { 1: '1ª', 2: '2ª', 3: '3ª', 4: '4ª', 5: '5ª', '-1': 'última' };
+const DAYS_EN = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const NTH_LABEL = /(?: of the month| do mês)(?: · \d{2}:\d{2})?$/;
+const nthSchedule = (days, time, lang) => {
+  const rules = (days || []).map(decodeNth).filter(Boolean);
+  const weekday = rules[0]?.weekday ?? 0;
+  const text = lang === 'pt'
+    ? `${rules.map(r => weekday === 0 || weekday === 6 ? (r.ordinal === -1 ? 'último' : NTH_PT[r.ordinal].replace('ª', 'º')) : NTH_PT[r.ordinal]).join(' e ')} ${NTH_WEEKDAYS[weekday].toLowerCase()} do mês`
+    : `${rules.map(r => NTH_EN[r.ordinal]).join(' & ')} ${DAYS_EN[weekday]} of the month`;
+  return (text.charAt(0).toUpperCase() + text.slice(1) + (time ? ` · ${time.slice(0, 5)}` : '')).slice(0, 120);
+};
+const formatNth = days => {
+  const rules = (days || []).map(decodeNth).filter(Boolean);
+  if (!rules.length) return 'Mensal';
+  return `${rules.map(r => NTH_ORDINALS.find(([o]) => o === r.ordinal)[1]).join(' e ')} ${NTH_WEEKDAYS[rules[0].weekday].toLowerCase()} do mês.`;
+};
 const { useState, useEffect, useCallback } = React;
 
 // ─── Supabase client (vanilla) ───────────────────────────────
@@ -359,10 +386,12 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
     if (clean.venue_id && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(clean.venue_id)) throw new Error('Identificador de local inválido.');
     if (clean.phone && !/^\+[1-9]\d{7,14}$/.test(clean.phone)) throw new Error('Telefone inválido.');
     if (clean.recurrence_time && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(clean.recurrence_time)) throw new Error('Hora inválida.');
-    if (clean.recurrence_type && !['none', 'daily', 'weekly', 'biweekly', 'monthly'].includes(clean.recurrence_type)) throw new Error('Recorrência inválida.');
+    if (clean.recurrence_type && !['none', 'daily', 'weekly', 'biweekly', 'monthly', 'monthly_nth'].includes(clean.recurrence_type)) throw new Error('Recorrência inválida.');
     const days = activity.recurrence_days ?? [];
     const monthly = clean.recurrence_type === 'monthly';
-    if (!Array.isArray(days) || days.some(day => !Number.isInteger(day) || day < (monthly ? 1 : 0) || day > (monthly ? 31 : 6))) {
+    const nth = clean.recurrence_type === 'monthly_nth';
+    if (!Array.isArray(days) || days.some(day => nth ? !decodeNth(day)
+      : !Number.isInteger(day) || day < (monthly ? 1 : 0) || day > (monthly ? 31 : 6))) {
       throw new Error('Dias da recorrência inválidos.');
     }
     const price = activity.price ?? null;
@@ -510,7 +539,7 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
       catch (err) { showToast(err.message, 'error'); return; }
       const needsAnchor = ['none', 'biweekly'].includes(form.recurrence_type);
       if (!form.title?.trim() || (needsAnchor && !form.start_date) || !form.recurrence_type || !form.recurrence_time
-        || (['weekly', 'biweekly', 'monthly'].includes(form.recurrence_type) && !form.recurrence_days.length)
+        || (['weekly', 'biweekly', 'monthly', 'monthly_nth'].includes(form.recurrence_type) && !form.recurrence_days.length)
         || form.is_free === null || (form.price === 0 && !form.is_free)
         || !categories.some(c => c.key === form.category) || !venues.some(v => v.id === form.venue_id)) {
         showToast('Preencha o título, o local, a categoria, o horário e os dados de preço obrigatórios.', 'error');
@@ -524,6 +553,10 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
       const cleanForm = Object.fromEntries(Object.entries(form).filter(([k]) => !k.startsWith('_')));
       if (form._discoveryDraft && form.recurrence_type === 'none') cleanForm.schedule = form.schedule || form.recurrence_time;
       if (form._discoveryDraft && !canUseDiscoveryImage(form)) cleanForm.imagem_url = null;
+      if (cleanForm.recurrence_type === 'monthly_nth') {
+        const lang = venueCurrency(venues.find(v => v.id === cleanForm.venue_id)?.address) === 'BRL' ? 'pt' : 'en';
+        cleanForm.schedule = nthSchedule(cleanForm.recurrence_days, cleanForm.recurrence_time, lang);
+      } else if (NTH_LABEL.test(cleanForm.schedule || '')) cleanForm.schedule = null; // rótulo de um monthly_nth anterior
       if (!cleanForm.venue_id) cleanForm.venue_id = null;
       if (!cleanForm.start_date) cleanForm.start_date = null;
       if (!cleanForm.end_date) cleanForm.end_date = null;
@@ -592,7 +625,7 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
     if (!r.venue_id)                                        missing.push('Local');
     if (!r.recurrence_type || r.recurrence_type === 'none') {
       if (!r.start_date) missing.push('Data de início');
-    } else if (r.recurrence_type === 'weekly' || r.recurrence_type === 'biweekly' || r.recurrence_type === 'monthly') {
+    } else if (['weekly', 'biweekly', 'monthly', 'monthly_nth'].includes(r.recurrence_type)) {
       if (!r.recurrence_days || r.recurrence_days.length === 0) missing.push('Dias da recorrência');
       if (!r.recurrence_time) missing.push('Horário da recorrência (para eventos repetidos)');
     }
@@ -756,7 +789,8 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
                 <option value="daily">Diário</option>
                 <option value="weekly">Semanal</option>
                 <option value="biweekly">Quinzenal</option>
-                <option value="monthly">Mensal</option>
+                <option value="monthly">Mensal (dia do mês)</option>
+                <option value="monthly_nth">Mensal (dia da semana do mês, ex.: 4ª quinta-feira)</option>
               </select>
             </div>
             {form.recurrence_type==='biweekly' && (
@@ -792,6 +826,33 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
                 )}
               </div>
             )}
+            {form.recurrence_type==='monthly_nth' && (() => {
+              const rules = (form.recurrence_days||[]).map(decodeNth).filter(Boolean);
+              const weekday = rules[0]?.weekday ?? 4;
+              const ordinals = rules.map(r => r.ordinal);
+              const setRule = (nextOrdinals, nextWeekday) => setForm({...form, recurrence_days: NTH_ORDINALS.map(([o]) => o)
+                .filter(o => nextOrdinals.includes(o)).map(o => encodeNth(o, nextWeekday))});
+              return (
+                <div className="form-group form-full">
+                  <label>Semana do mês e dia da semana</label>
+                  <div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:4,alignItems:'center'}}>
+                    {NTH_ORDINALS.map(([o, label]) => {
+                      const sel = ordinals.includes(o);
+                      return (
+                        <button key={o} type="button" aria-pressed={sel}
+                          style={{padding:'6px 14px',borderRadius:20,border:'1px solid',fontSize:13,fontWeight:600,cursor:'pointer',
+                            backgroundColor:sel?'#1B6B45':'transparent', borderColor:sel?'#1B6B45':'#D3D1C7', color:sel?'#fff':'#4A4A46'}}
+                          onClick={()=>setRule(sel ? ordinals.filter(x=>x!==o) : [...ordinals, o], weekday)}>{label}</button>
+                      );
+                    })}
+                    <select aria-label="Dia da semana" value={weekday} onChange={e=>setRule(ordinals, Number(e.target.value))}>
+                      {NTH_WEEKDAYS.map((d,i)=><option key={i} value={i}>{d}</option>)}
+                    </select>
+                  </div>
+                  <span style={{fontSize:12,color:'#6B6B66'}}>{rules.length ? formatNth(form.recurrence_days) : 'Escolha pelo menos uma semana.'} As datas são calculadas pelo calendário; num mês sem 5ª ocorrência não há sessão.</span>
+                </div>
+              );
+            })()}
             {(form._discoveryDraft || (form.recurrence_type && form.recurrence_type!=='none')) && (
               <div className="form-group">
                 <label>{form._discoveryDraft ? 'Hora local da atividade' : 'Horário da Recorrência (para eventos repetidos)'}</label>
