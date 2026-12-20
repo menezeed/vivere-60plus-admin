@@ -165,6 +165,25 @@ const NTH_EN = { 1: '1st', 2: '2nd', 3: '3rd', 4: '4th', 5: '5th', '-1': 'last' 
 const NTH_PT = { 1: '1ª', 2: '2ª', 3: '3ª', 4: '4ª', 5: '5ª', '-1': 'última' };
 const DAYS_EN = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const NTH_LABEL = /(?: of the month| do mês)(?: · \d{2}:\d{2})?$/;
+// Engine 0037: next_session_confirmed = false — o padrão (dias, hora) é conhecido, a próxima sessão não. A app mostra
+// "Confirme a próxima sessão com o organizador" e não a põe em Hoje, nas datas nem nos lembretes. supported: a coluna
+// existe (as linhas carregadas trazem-na); sem ela a coluna nunca é enviada e tudo fica como antes.
+// Devolve { error } ou { values } a juntar ao registo gravado. Nunca inventa uma data.
+const UNCONFIRMABLE = ['weekly', 'biweekly', 'monthly', 'monthly_nth'];
+function nextSessionRules(form, supported) {
+  if (!supported) return { values: {} };
+  const unconfirmed = form.next_session_confirmed === false;
+  if (unconfirmed && !UNCONFIRMABLE.includes(form.recurrence_type)) return { values: { next_session_confirmed: true } };
+  // Uma data de início numa quinzenal é a sessão confirmada (âncora): confirma.
+  if (unconfirmed && form.recurrence_type === 'biweekly' && form.start_date) return { values: { next_session_confirmed: true } };
+  if (unconfirmed && (!(form.recurrence_days || []).length || !form.recurrence_time)) {
+    return { error: 'Para "Próxima sessão por confirmar", indique os dias e a hora.' };
+  }
+  if (!unconfirmed && form.recurrence_type === 'biweekly' && !form.start_date) {
+    return { error: 'Quinzenal: indique a Data Início de uma sessão confirmada, ou marque "Próxima sessão por confirmar".' };
+  }
+  return { values: { next_session_confirmed: !unconfirmed } };
+}
 const nthSchedule = (days, time, lang) => {
   const rules = (days || []).map(decodeNth).filter(Boolean);
   const weekday = rules[0]?.weekday ?? 0;
@@ -358,6 +377,8 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
   const [form, setForm]       = useState({});
   const [saving, setSaving]   = useState(false);
   const [importQueue, setImportQueue] = useState([]);
+  // Engine 0037 aplicada: as linhas de activities trazem next_session_confirmed.
+  const unconfirmedSupported = rows.some(r => Object.prototype.hasOwnProperty.call(r, 'next_session_confirmed'));
 
   function validateDiscoveryActivity(activity) {
     if (!activity || typeof activity !== 'object' || Array.isArray(activity)) throw new Error('Atividade inválida.');
@@ -537,7 +558,7 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
       }
       try { validateDiscoveryActivity(form); }
       catch (err) { showToast(err.message, 'error'); return; }
-      const needsAnchor = ['none', 'biweekly'].includes(form.recurrence_type);
+      const needsAnchor = form.recurrence_type === 'none' || (form.recurrence_type === 'biweekly' && form.next_session_confirmed !== false);
       if (!form.title?.trim() || (needsAnchor && !form.start_date) || !form.recurrence_type || !form.recurrence_time
         || (['weekly', 'biweekly', 'monthly', 'monthly_nth'].includes(form.recurrence_type) && !form.recurrence_days.length)
         || form.is_free === null || (form.price === 0 && !form.is_free)
@@ -546,6 +567,8 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
         return;
       }
     }
+    const nextSession = nextSessionRules(form, unconfirmedSupported);
+    if (nextSession.error) { showToast(nextSession.error, 'error'); return; }
     setSaving(true);
     try {
       // Remove campos que existem só no estado do formulário (nunca no banco) —
@@ -560,10 +583,13 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
       if (!cleanForm.venue_id) cleanForm.venue_id = null;
       if (!cleanForm.start_date) cleanForm.start_date = null;
       if (!cleanForm.end_date) cleanForm.end_date = null;
+      Object.assign(cleanForm, nextSession.values);
+      if (!unconfirmedSupported) delete cleanForm.next_session_confirmed;
       if (modal === 'new') {
         const now = new Date();
         const today = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
-        const body = form._discoveryDraft ? cleanForm : { ...cleanForm, start_date: cleanForm.start_date || today };
+        // Por confirmar: sem data (hoje seria uma data inventada).
+        const body = form._discoveryDraft || cleanForm.next_session_confirmed === false ? cleanForm : { ...cleanForm, start_date: cleanForm.start_date || today };
         await db.post('activities', body);
         if (form._discoveryDraft) setImportQueue(queue => queue.filter(draft => draft._queueId !== form._queueId));
         showToast('Atividade criada!', 'success');
@@ -628,6 +654,7 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
     } else if (['weekly', 'biweekly', 'monthly', 'monthly_nth'].includes(r.recurrence_type)) {
       if (!r.recurrence_days || r.recurrence_days.length === 0) missing.push('Dias da recorrência');
       if (!r.recurrence_time) missing.push('Horário da recorrência (para eventos repetidos)');
+      if (r.recurrence_type === 'biweekly' && !r.start_date && r.next_session_confirmed !== false) missing.push('Data Início da quinzenal (ou "Próxima sessão por confirmar")');
     }
     if (!r.recurrence_type || r.recurrence_type === 'none') {
       if (!r.schedule) missing.push('Horário (para evento único)');
@@ -704,7 +731,7 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
                 <td><strong>{r.title}</strong></td>
                 <td style={{color:'var(--muted)',fontSize:13}}>{venues.find(v=>v.id===r.venue_id)?.name || '—'}</td>
                 <td><span className="badge badge-gray">{r.category}</span></td>
-                <td>{r.recurrence_type && r.recurrence_type!=='none' ? <span className="badge badge-green">{r.recurrence_type==='daily'?'Diário':r.recurrence_type==='weekly'?'Semanal':r.recurrence_type==='biweekly'?'Quinzenal':'Mensal'}</span> : <span className="badge badge-gray">Único</span>}</td>
+                <td>{r.recurrence_type && r.recurrence_type!=='none' ? <span className="badge badge-green">{r.recurrence_type==='daily'?'Diário':r.recurrence_type==='weekly'?'Semanal':r.recurrence_type==='biweekly'?'Quinzenal':'Mensal'}</span> : <span className="badge badge-gray">Único</span>}{r.next_session_confirmed === false && <span className="badge badge-gray" title="Próxima sessão por confirmar"> por confirmar</span>}</td>
                 <td style={{color:'var(--muted)',fontSize:13}}>{r.schedule}</td>
                 <td>{r.is_free ? <span className="badge badge-green">Grátis</span> : displayPrice(r)}</td>
                 <td>
@@ -796,6 +823,16 @@ function ActivitiesTab({ showToast, categories = [], loadingCategories = false }
             {form.recurrence_type==='biweekly' && (
               <div className="form-group form-full" style={{background:'var(--warn-l)',borderRadius:8,padding:'10px 12px'}}>
                 <span style={{fontSize:13,color:'var(--warn)'}}>⚠️ Para "Quinzenal", a <strong>Data Início</strong> abaixo é usada como referência da 1ª ocorrência — a atividade aparecerá nessa semana, pula a seguinte, aparece na próxima, e assim por diante.</span>
+              </div>
+            )}
+            {unconfirmedSupported && UNCONFIRMABLE.includes(form.recurrence_type) && (
+              <div className="form-group form-full">
+                <label style={{display:'flex',gap:8,alignItems:'center'}}>
+                  <input type="checkbox" style={{width:'auto'}} checked={form.next_session_confirmed === false}
+                    onChange={e=>setForm({...form,next_session_confirmed:!e.target.checked})} />
+                  Próxima sessão por confirmar
+                </label>
+                <small>Os dias e a hora são conhecidos, a próxima sessão não. O app mostra o padrão com "Confirme a próxima sessão com o organizador" e não o põe em Hoje, nas datas nem nos lembretes. Indicar a Data Início de uma sessão confirmada confirma a quinzenal.</small>
               </div>
             )}
             {(form.recurrence_type==='weekly'||form.recurrence_type==='biweekly'||form.recurrence_type==='monthly') && (
